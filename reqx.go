@@ -334,6 +334,9 @@ func SetBaseURL(url string) { DefaultClient.BaseURL = strings.TrimRight(url, "/"
 // SetLogHandler enables logging globally and passes the structured log map to your hook.
 func SetLogHandler(handler func(LogEntry)) { DefaultClient.SetLogHandler(handler) }
 
+// SetProxy
+func SetProxy(url string) { DefaultClient.SetProxy(url) }
+
 // EnableLog turns on the default terminal JSON logging globally.
 func EnableLog() { DefaultClient.EnableLog() }
 
