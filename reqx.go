@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -33,29 +34,29 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("reqx: HTTP %s", e.Status)
 }
 
-// LogEvent contains all the details of the request lifecycle.
-type LogEvent struct {
-	Request     *http.Request
-	RequestBody []byte    // Safely captured request body
-	Response    *Response // Will be nil if network failed
-	Error       error
-	Duration    time.Duration
-	RemoteAddr  string // The actual connected IP address
-}
-
 // Client is the reusable HTTP client.
 type Client struct {
 	HTTPClient *http.Client
 	BaseURL    string
 
-	// Logger is an optional hook that fires after every request.
-	Logger func(e LogEvent)
+	// LogHandler is the hook where reqx pushes structured log maps.
+	LogHandler func(entry LogEntry)
+	// LogEnabled is the global toggle for logging.
+	LogEnabled bool
 }
 
 // New creates a new Client with sensible defaults.
 func New() *Client {
 	return &Client{
 		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		LogEnabled: false, // Silent by default
+		LogHandler: func(entry LogEntry) {
+			// Fallback default logger prints JSON to stdout
+			b, err := json.Marshal(entry)
+			if err == nil {
+				os.Stdout.Write(append(b, '\n'))
+			}
+		},
 	}
 }
 
@@ -69,6 +70,7 @@ type Request struct {
 
 	// bodyProvider delays body creation until Do() is called
 	bodyProvider func() (io.Reader, string, error)
+	logEnabled   bool // Per-request logging toggle
 }
 
 // Get, Post, Put, Patch, Delete initialize a new request builder.
@@ -78,6 +80,7 @@ func (c *Client) Put(u string) *Request    { return c.Req(http.MethodPut, u) }
 func (c *Client) Patch(u string) *Request  { return c.Req(http.MethodPatch, u) }
 func (c *Client) Delete(u string) *Request { return c.Req(http.MethodDelete, u) }
 
+// Req initializes the Request builder and inherits the global log state.
 func (c *Client) Req(method, u string) *Request {
 	return &Request{
 		client:      c,
@@ -85,7 +88,20 @@ func (c *Client) Req(method, u string) *Request {
 		url:         u,
 		headers:     make(http.Header),
 		queryParams: url.Values{},
+		logEnabled:  c.LogEnabled, // Inherit global state instantly
 	}
+}
+
+// EnableLog forces logging ON for this specific request.
+func (r *Request) EnableLog() *Request {
+	r.logEnabled = true
+	return r
+}
+
+// DisableLog forces logging OFF for this specific request.
+func (r *Request) DisableLog() *Request {
+	r.logEnabled = false
+	return r
 }
 
 // Header adds a single HTTP header.
@@ -146,7 +162,6 @@ func (r *Request) Body(reader io.Reader, contentType string) *Request {
 }
 
 // Multipart sets the request body as multipart/form-data.
-// Uses io.Pipe to stream the body directly without buffering into memory.
 func (r *Request) Multipart(fields map[string]string, files map[string]io.Reader) *Request {
 	r.bodyProvider = func() (io.Reader, string, error) {
 		pr, pw := io.Pipe()
@@ -181,7 +196,6 @@ func (r *Request) Multipart(fields map[string]string, files map[string]io.Reader
 }
 
 // Do executes the request.
-// Do executes the HTTP request, handles logging, and reads the response.
 func (r *Request) Do(ctx context.Context) (*Response, error) {
 	// 1. Resolve URL
 	fullURL, err := r.resolveURL()
@@ -209,11 +223,11 @@ func (r *Request) Do(ctx context.Context) (*Response, error) {
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	// 4. Capture request body for logging (skips streaming multipart to save memory)
+	// 4. Capture request body for logging (if enabled)
 	var reqBodyBytes []byte
-	if r.client.Logger != nil && req.Body != nil && !strings.Contains(contentType, "multipart") {
+	if r.logEnabled && r.client.LogHandler != nil && req.Body != nil && !strings.Contains(contentType, "multipart") {
 		reqBodyBytes, _ = io.ReadAll(req.Body)
-		req.Body = io.NopCloser(bytes.NewReader(reqBodyBytes)) // Restore body for execution
+		req.Body = io.NopCloser(bytes.NewReader(reqBodyBytes))
 	}
 
 	// 5. Execute Request
@@ -221,9 +235,7 @@ func (r *Request) Do(ctx context.Context) (*Response, error) {
 	raw, err := r.client.HTTPClient.Do(req)
 
 	if err != nil {
-		if r.client.Logger != nil {
-			r.client.Logger(LogEvent{Request: req, RequestBody: reqBodyBytes, Error: err, Duration: time.Since(start)})
-		}
+		r.fireLog(req, reqBodyBytes, nil, err, time.Since(start))
 		return nil, fmt.Errorf("reqx: execute: %w", err)
 	}
 	defer raw.Body.Close()
@@ -231,9 +243,7 @@ func (r *Request) Do(ctx context.Context) (*Response, error) {
 	// 6. Read Response
 	resBytes, err := io.ReadAll(raw.Body)
 	if err != nil {
-		if r.client.Logger != nil {
-			r.client.Logger(LogEvent{Request: req, RequestBody: reqBodyBytes, Error: err, Duration: time.Since(start)})
-		}
+		r.fireLog(req, reqBodyBytes, nil, err, time.Since(start))
 		return nil, fmt.Errorf("reqx: read response: %w", err)
 	}
 
@@ -245,14 +255,7 @@ func (r *Request) Do(ctx context.Context) (*Response, error) {
 	}
 
 	// 7. Fire Success Log
-	if r.client.Logger != nil {
-		r.client.Logger(LogEvent{
-			Request:     req,
-			RequestBody: reqBodyBytes,
-			Response:    res,
-			Duration:    time.Since(start),
-		})
-	}
+	r.fireLog(req, reqBodyBytes, res, nil, time.Since(start))
 
 	// 8. Handle HTTP Errors (Status >= 400)
 	if res.StatusCode >= 400 {
@@ -303,7 +306,6 @@ type Response struct {
 func (res *Response) Text() string { return string(res.Body) }
 
 // JSON decodes the response body into a generic interface{} (any).
-// Useful when you don't want to define a struct.
 func (res *Response) JSON() (any, error) {
 	if res == nil || len(res.Body) == 0 {
 		return nil, errors.New("reqx: empty response body")
@@ -320,3 +322,27 @@ func (res *Response) Decode(v any) error {
 	}
 	return json.Unmarshal(res.Body, v)
 }
+
+// --- Global Package-Level Client ---
+
+var DefaultClient = New()
+
+// SetBaseURL configures the BaseURL for the global client.
+// Note: Call this during application startup.
+func SetBaseURL(url string) { DefaultClient.BaseURL = strings.TrimRight(url, "/") }
+
+// SetLogHandler enables logging globally and passes the structured log map to your hook.
+func SetLogHandler(handler func(LogEntry)) { DefaultClient.SetLogHandler(handler) }
+
+// EnableLog turns on the default terminal JSON logging globally.
+func EnableLog() { DefaultClient.EnableLog() }
+
+// DisableLog turns off logging globally.
+func DisableLog() { DefaultClient.DisableLog() }
+
+// Global Request Wrappers
+func Get(u string) *Request    { return DefaultClient.Get(u) }
+func Post(u string) *Request   { return DefaultClient.Post(u) }
+func Put(u string) *Request    { return DefaultClient.Put(u) }
+func Patch(u string) *Request  { return DefaultClient.Patch(u) }
+func Delete(u string) *Request { return DefaultClient.Delete(u) }
